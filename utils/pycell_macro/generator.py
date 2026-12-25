@@ -14,6 +14,25 @@ import klayout.db
 LIB = 'SG13_dev'
 
 def parse_netlist(netlist: str) -> List[Dict[str, str]]:
+    # PATCH (2026-12-25): IHP Open PDK compatibility.
+    # AnalogAcademy targets PDK eb1b540c5 (2025-05-06); tested against
+    # PDK e73adb404 (2026-11-10), KLayout 0.30.14 / Python 3.12.
+    # PDK 92e2578a6 (2026-05-22) added mm_ok to the device netlists.
+    # It is a simulation mismatch parameter, not a layout dimension.
+    # The original anchored regexes rejected lines containing mm_ok,
+    # silently producing an empty GDS. Strip it only in the parser.
+    netlist = re.sub(r"[ \t]+mm_ok=[^ \t\r\n]+", "", netlist)
+    # The original parser also rejected nm dimensions (e.g. w=720n),
+    # independently of the PDK update. Normalize them to um (0.72u).
+    netlist = re.sub(
+        r"^XM[^\r\n]*",
+        lambda line: re.sub(
+            r"\b([wl])=([\d.]+)n\b",
+            lambda dim: f"{dim[1]}={float(dim[2]) / 1000:.15g}u",
+            line[0],
+        ),
+        netlist, flags=re.MULTILINE,
+    )
     # Define regular expression patterns for each component type
     patterns = {
         'ipin': re.compile(r"^\*\.ipin\s+(\S+)\s*$", re.MULTILINE),
@@ -101,7 +120,12 @@ def parse_netlist(netlist: str) -> List[Dict[str, str]]:
 def generate_devices(netlist: str, output: str):
     
     components = parse_netlist(netlist)
-    lib = pya.Library.library_by_name(LIB)
+    # PATCH (2026-12-25): PDK commit 393185572 (2026-07-15) made
+    # SG13_dev technology-specific to support SG13G2 / SG13CMOS5L
+    # coexistence. The former unqualified lookup now returns None.
+    lib = pya.Library.library_by_name(LIB, "sg13g2")
+    if lib is None:
+        raise RuntimeError(f"Library {LIB} not found for technology sg13g2")
 
     layout = klayout.db.Layout(True)
     layout.dbu = 0.001
@@ -290,7 +314,14 @@ def generate_devices(netlist: str, output: str):
         for i in range(1,m+1):
             pcell_decl = lib.layout().pcell_declaration('cmim')
             params = pcell_decl.params_as_hash(pcell_decl.get_parameters())
-            pcell = layout.add_pcell_variant(lib, pcell_decl.id(), {'w': f'{width}u', 'l': f'{length}u'})
+            # PATCH (2026-12-25): the tutorial's PDK (eb1b540c5, 2025-05-06)
+            # did not execute capacitor callbacks; supplied w/l were used as-is.
+            # PDK commit 87c6905a1ab01e1c19237d3cffc12f0cc053c178 (2026-02-16)
+            # introduced initial capacitor PCell callback support (CbCap).
+            # With callbacks active, the existing default Calculate='w&l'
+            # recomputes geometry from the default capacitance, overriding w/l.
+            # Calculate='C' preserves the netlist dimensions and derives C.
+            pcell = layout.add_pcell_variant(lib, pcell_decl.id(), {'w': f'{width}u', 'l': f'{length}u', 'Calculate': 'C'})
             cell=layout.cell(pcell)
             bbox=cell.bbox()
             xstep = xstep + 100 + cell_w
